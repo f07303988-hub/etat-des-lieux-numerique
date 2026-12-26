@@ -1,44 +1,61 @@
-const CACHE_NAME = 'edl-pasly-v3'; // ⚠️ Incrémenter ce numéro à chaque mise à jour importante du code
-                                     // (surtout après un correctif de sécurité) pour forcer le
-                                     // nettoyage de l'ancien cache sur les appareils des utilisateurs.
-const APP_SHELL = ['./', './index.html'];
+/*
+ * Service worker — État des lieux numérique
+ * Rôle : rendre l'appli utilisable hors connexion et installable (PWA).
+ * Il ne touche JAMAIS à IndexedDB ni aux données : il ne gère que les fichiers de l'appli
+ * (index.html, manifest, icônes) dans le Cache Storage.
+ *
+ * Stratégie : "stale-while-revalidate" — l'appli s'ouvre instantanément depuis le cache
+ * (pas d'écran blanc, même sans réseau) et se met à jour en arrière-plan : une nouvelle
+ * version de index.html est donc prise en compte au lancement SUIVANT.
+ *
+ * Le nom du cache est préfixé : ce service worker ne supprime que SES anciens caches
+ * (le Cache Storage est partagé par tout le domaine, par ex. github.io).
+ */
+const CACHE_PREFIX = 'edl-commercial-shell-';
+const CACHE = CACHE_PREFIX + 'v1';
+const SHELL_KEY = './index.html';
+const OPTIONAL = ['./', '../manifest.json', '../icon-192.png', '../icon-512.png'];
 
 self.addEventListener('install', (event) => {
-  self.skipWaiting();
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL))
-  );
+  event.waitUntil((async () => {
+    const cache = await caches.open(CACHE);
+    await cache.add(new Request(SHELL_KEY, { cache: 'reload' })); // indispensable (contourne le cache HTTP)
+    await Promise.all(OPTIONAL.map((u) => cache.add(u).catch(() => {}))); // au mieux
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    )
-  );
-  self.clients.claim();
+  event.waitUntil((async () => {
+    const names = await caches.keys();
+    await Promise.all(
+      names.filter((n) => (n.startsWith(CACHE_PREFIX) && n !== CACHE) || /^edl-pasly-v\d+$/.test(n)).map((n) => caches.delete(n))
+    );
+    await self.clients.claim();
+  })());
 });
 
-// Stratégie : NETWORK-FIRST.
-// On essaie toujours de récupérer la dernière version depuis le réseau en priorité,
-// pour ne jamais faire tourner une version obsolète (et potentiellement corrigée
-// pour une faille de sécurité) alors qu'une connexion est disponible.
-// Le cache ne sert que de secours si le réseau échoue (hors-ligne, salle sans réseau, etc.).
 self.addEventListener('fetch', (event) => {
-  if (event.request.method !== 'GET') return;
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+  if (url.pathname.endsWith('/licences.json')) return; // liste des licences : toujours lue en direct, jamais en cache
 
+  const isNav = req.mode === 'navigate';
+  const key = isNav ? SHELL_KEY : req;
+
+  const cachePromise = caches.open(CACHE);
+  const update = cachePromise.then((cache) =>
+    fetch(req).then((res) => {
+      if (res && res.ok && res.type === 'basic') cache.put(key, res.clone());
+      return res;
+    })
+  );
+  event.waitUntil(update.catch(() => {}));
   event.respondWith(
-    fetch(event.request)
-      .then((networkResponse) => {
-        if (networkResponse && networkResponse.status === 200) {
-          const clone = networkResponse.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
-          return networkResponse;
-        }
-        // Le serveur a répondu mais avec une erreur (404, 500, site hors ligne...) :
-        // on bascule sur le cache si on en a un, plutôt que d'afficher l'erreur.
-        return caches.match(event.request).then((cached) => cached || networkResponse);
-      })
-      .catch(() => caches.match(event.request))
+    cachePromise
+      .then((cache) => cache.match(key, { ignoreSearch: true }))
+      .then((cached) => cached || update)
   );
 });
